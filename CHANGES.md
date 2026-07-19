@@ -22,6 +22,16 @@
   sibling lists: on a flat document with 10,000 children the axis drops from
   ~450 ms to ~84 µs, matching `following`.
 
+- Serialization is much cheaper: the serializer now writes directly to the
+  output instead of building an intermediate string per output token, the
+  output generator no longer constructs two sub-generators per node edge,
+  and text/attribute escaping — as well as entity expansion and whitespace
+  normalization during parsing — only copies the content when there is
+  actually something to change. Serializing a 10,000-element document drops
+  from ~130,000 allocations to 9 and runs ~3× faster; parsing text-heavy
+  documents gets ~10–15% faster. Serialization I/O errors are now propagated
+  as `Error::Io` instead of panicking on a failing writer.
+
 ## [0.31.2] - 2025-04-09
 
 ### Bugs fixed

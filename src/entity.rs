@@ -20,9 +20,21 @@ fn parse_content(
     attribute: bool,
     base_position: usize,
 ) -> Result<Cow<str>, ParseError> {
-    let mut result = String::new();
-    let mut chars = content.char_indices().peekable();
-    let mut change = false;
+    // fast path: no entities to expand and no whitespace to normalize
+    // means the content is passed through unchanged, without copying
+    let needs_work = |c: char| c == '\r' || c == '&' || (attribute && (c == '\t' || c == '\n'));
+    let first = match content.find(needs_work) {
+        Some(first) => first,
+        None => return Ok(content),
+    };
+    let mut result = String::with_capacity(content.len());
+    result.push_str(&content[..first]);
+    // positions are mapped back to byte offsets in the full content, so
+    // error spans are unaffected by the fast-path skip
+    let mut chars = content[first..]
+        .char_indices()
+        .map(|(position, c)| (position + first, c))
+        .peekable();
     while let Some((position, c)) = chars.next() {
         // https://www.w3.org/TR/xml/#sec-line-ends
         if c == '\r' {
@@ -38,7 +50,6 @@ fn parse_content(
                 // https://www.w3.org/TR/xml/#AVNormalize
                 result.push(' ');
             }
-            change = true;
         } else if c == '&' {
             let mut entity = String::new();
             let mut is_complete = false;
@@ -54,7 +65,6 @@ fn parse_content(
             if !is_complete {
                 return Err(ParseError::UnclosedEntity(entity, base_position + position));
             }
-            change = true;
 
             if let Some(entity) = entity.strip_prefix('#') {
                 let first_char = entity.chars().next().ok_or_else(|| {
@@ -100,17 +110,14 @@ fn parse_content(
             // https://www.w3.org/TR/xml/#AVNormalize
             // \r and \r\n already handled earlier
             result.push(' ');
-            change = true;
         } else {
             result.push(c);
         }
     }
 
-    if !change {
-        Ok(content)
-    } else {
-        Ok(result.into())
-    }
+    // any character found by the fast-path scan modifies the output, so
+    // reaching here means the content changed
+    Ok(result.into())
 }
 
 pub(crate) fn serialize_text<'a, N: Normalizer>(
@@ -118,27 +125,24 @@ pub(crate) fn serialize_text<'a, N: Normalizer>(
     normalizer: &N,
     unescaped_gt: bool,
 ) -> Cow<'a, str> {
-    let mut result = String::new();
-    let mut change = false;
     // if we had normalized_iter on the trait we avoid this string allocation
     let normalized_content = normalizer.normalize(content);
 
-    for c in normalized_content.chars() {
+    // fast path: text without characters that (may) need escaping is
+    // passed through unchanged, without copying
+    let first = match normalized_content.find(['&', '<', '>']) {
+        Some(first) => first,
+        None => return normalized_content,
+    };
+    let mut result = String::with_capacity(normalized_content.len() + 8);
+    result.push_str(&normalized_content[..first]);
+
+    for c in normalized_content[first..].chars() {
         match c {
-            '&' => {
-                change = true;
-                result.push_str("&amp;")
-            }
-            '<' => {
-                change = true;
-                result.push_str("&lt;")
-            }
-            '>' if !unescaped_gt => {
-                change = true;
-                result.push_str("&gt;")
-            }
+            '&' => result.push_str("&amp;"),
+            '<' => result.push_str("&lt;"),
+            '>' if !unescaped_gt => result.push_str("&gt;"),
             '>' if unescaped_gt => {
-                change = true;
                 // take last two characters added to result
                 let mut last_two = result.chars().rev().take(2);
                 let last = last_two.next();
@@ -156,11 +160,7 @@ pub(crate) fn serialize_text<'a, N: Normalizer>(
         }
     }
 
-    if !change {
-        normalized_content
-    } else {
-        result.into()
-    }
+    result.into()
 }
 
 pub(crate) fn serialize_cdata<'a, N: Normalizer>(
@@ -219,36 +219,28 @@ pub(crate) fn serialize_attribute<'a, N: Normalizer>(
     content: Cow<'a, str>,
     normalizer: &N,
 ) -> Cow<'a, str> {
-    let mut result = String::new();
-    let mut change = false;
     let normalized_content = normalizer.normalize(content);
-    for c in normalized_content.chars() {
+
+    // fast path: values without characters that need escaping are
+    // passed through unchanged, without copying
+    let first = match normalized_content.find(['&', '<', '\'', '"']) {
+        Some(first) => first,
+        None => return normalized_content,
+    };
+    let mut result = String::with_capacity(normalized_content.len() + 8);
+    result.push_str(&normalized_content[..first]);
+
+    for c in normalized_content[first..].chars() {
         match c {
-            '&' => {
-                change = true;
-                result.push_str("&amp;")
-            }
-            '<' => {
-                change = true;
-                result.push_str("&lt;")
-            }
-            '\'' => {
-                change = true;
-                result.push_str("&apos;")
-            }
-            '"' => {
-                change = true;
-                result.push_str("&quot;")
-            }
+            '&' => result.push_str("&amp;"),
+            '<' => result.push_str("&lt;"),
+            '\'' => result.push_str("&apos;"),
+            '"' => result.push_str("&quot;"),
             _ => result.push(c),
         }
     }
 
-    if !change {
-        normalized_content
-    } else {
-        result.into()
-    }
+    result.into()
 }
 
 #[cfg(test)]
