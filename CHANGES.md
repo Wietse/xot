@@ -2,6 +2,13 @@
 
 ## [Unreleased] - ReleaseDate
 
+### Other changes
+
+- Fixed warnings from lints introduced in newer Rust toolchains (checked with
+  1.97): `mismatched_lifetime_syntaxes` (elided lifetimes in return types now
+  written as `<'_>`), `clippy::manual_ignore_case_cmp` and
+  `clippy::manual_contains`. No behavior changes.
+
 ## [0.31.2] - 2025-04-09
 
 ### Bugs fixed
