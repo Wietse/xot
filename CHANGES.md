@@ -9,6 +9,12 @@
   written as `<'_>`), `clippy::manual_ignore_case_cmp` and
   `clippy::manual_contains`. No behavior changes.
 
+- Added a benchmark suite: `cargo bench --bench perf` (divan wall-clock
+  benches for parse, serialize, axis iteration, name interning, and tree
+  building/manipulation) and `cargo bench --bench memory` (an
+  allocation-accounting bench reporting alloc counts, churn, peak and live
+  bytes per workload).
+
 ## [0.31.2] - 2025-04-09
 
 ### Bugs fixed

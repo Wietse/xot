@@ -34,3 +34,19 @@ icu = { version = "~1", optional = true }
 insta = { version = "1.21.2" }
 rstest = "0.16.0"
 proptest = "1.0.0"
+divan = "0.1.17"
+
+# The library carries no #[bench] functions — benchmarks live in the
+# harness = false targets below. Without this, `cargo bench` runs the
+# lib's unit-test harness in bench mode first, printing every #[test]
+# as "ignored" before the bench output.
+[lib]
+bench = false
+
+[[bench]]
+name = "perf"
+harness = false
+
+[[bench]]
+name = "memory"
+harness = false
