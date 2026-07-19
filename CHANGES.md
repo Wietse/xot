@@ -22,6 +22,18 @@
   sibling lists: on a flat document with 10,000 children the axis drops from
   ~450 ms to ~84 µs, matching `following`.
 
+- Parsing is much cheaper: `parse` no longer builds the span-information
+  map that `parse_with_span_info` returns (it was constructed and thrown
+  away — for larger documents the dominant transient allocation; error spans
+  are now tracked directly by the parser), element and attribute names are
+  borrowed from the input instead of copied per tag, name interning looks up
+  names without allocating a key (the lookup table is now keyed namespace →
+  name), and entity-free content is no longer copied character by character.
+  Parsing a 10,000-element document drops from ~50,000 allocations to
+  ~10,000 (one per text node, which the tree owns), peak transient memory
+  now equals the final tree size (was 2×), and parse time drops ~3×; error
+  values and spans are unchanged.
+
 - Serialization is much cheaper: the serializer now writes directly to the
   output instead of building an intermediate string per output token, the
   output generator no longer constructs two sub-generators per node edge,
