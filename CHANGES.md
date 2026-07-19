@@ -15,6 +15,13 @@
   allocation-accounting bench reporting alloc counts, churn, peak and live
   bytes per workload).
 
+- `preceding` now uses a lazy custom iterator built on the same
+  reverse-preorder walk as `reverse_preorder`, skipping ancestors in O(1).
+  The previous implementation eagerly collected every preceding subtree into
+  vectors nested in boxed `chain` iterators, which was quadratic on wide
+  sibling lists: on a flat document with 10,000 children the axis drops from
+  ~450 ms to ~84 µs, matching `following`.
+
 ## [0.31.2] - 2025-04-09
 
 ### Bugs fixed

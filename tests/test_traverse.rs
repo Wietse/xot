@@ -1,4 +1,4 @@
-use xot::{NodeEdge, Xot};
+use xot::{Node, NodeEdge, Xot};
 
 #[test]
 fn test_traverse() {
@@ -200,4 +200,87 @@ fn test_all_following_attribute() {
     let h = xot.next_sibling(g).unwrap();
     let siblings = xot.all_following(c).collect::<Vec<_>>();
     assert_eq!(siblings, vec![d, foo, e, f, g, h]);
+}
+
+/// Reference implementation of the `preceding` axis, straight from its
+/// documentation: all nodes before `node` in document order, without
+/// the node itself, its ancestors, or namespace/attribute nodes —
+/// yielded in reverse document order.
+fn naive_preceding(xot: &Xot, doc: Node, node: Node) -> Vec<Node> {
+    let all: Vec<Node> = xot.descendants(doc).collect();
+    let ancestors: Vec<Node> = xot.ancestors(node).collect();
+    let pos = all
+        .iter()
+        .position(|n| *n == node)
+        .expect("node must be a normal node in the document");
+    all[..pos]
+        .iter()
+        .rev()
+        .filter(|n| !ancestors.contains(n))
+        .copied()
+        .collect()
+}
+
+#[test]
+fn test_preceding() {
+    let mut xot = xot::Xot::new();
+    let root = xot
+        .parse(r#"<p><a/><b><c/><d foo="FOO"/><e/></b><f><g/><h/></f></p>"#)
+        .unwrap();
+    let p = xot.document_element(root).unwrap();
+    let a = xot.first_child(p).unwrap();
+    let b = xot.next_sibling(a).unwrap();
+    let c = xot.first_child(b).unwrap();
+    let d = xot.next_sibling(c).unwrap();
+    let e = xot.next_sibling(d).unwrap();
+    let f = xot.next_sibling(b).unwrap();
+    let g = xot.first_child(f).unwrap();
+    let h = xot.next_sibling(g).unwrap();
+    assert_eq!(xot.preceding(e).collect::<Vec<_>>(), vec![d, c, a]);
+    assert_eq!(xot.preceding(h).collect::<Vec<_>>(), vec![g, e, d, c, b, a]);
+    assert_eq!(xot.preceding(p).collect::<Vec<_>>(), vec![]);
+    assert_eq!(xot.preceding(root).collect::<Vec<_>>(), vec![]);
+}
+
+#[test]
+fn test_preceding_matches_naive_for_every_node() {
+    let docs = [
+        r#"<p><a/><b><c/><d foo="FOO"/><e/></b><f><g/><h/></f></p>"#,
+        r#"<a><b><c><d/><e/></c><f/></b><g/></a>"#,
+        r#"<r>text<a x="1" y="2">inner</a><!--comment--><?pi data?><b><c>deep</c></b>tail</r>"#,
+        r#"<r xmlns:n="http://example.com"><n:a n:k="v"/><b/></r>"#,
+        r#"<single/>"#,
+    ];
+    for doc_str in docs {
+        let mut xot = xot::Xot::new();
+        let doc = xot.parse(doc_str).unwrap();
+        let all: Vec<Node> = xot.descendants(doc).collect();
+        for node in all {
+            let expected = naive_preceding(&xot, doc, node);
+            let actual: Vec<Node> = xot.preceding(node).collect();
+            assert_eq!(actual, expected, "preceding mismatch in {doc_str}");
+        }
+    }
+}
+
+#[test]
+fn test_preceding_from_attribute_node() {
+    // An attribute node sits after its element and before the
+    // element's children in document order; the element itself is its
+    // parent. So its preceding axis equals that of its owner element.
+    let mut xot = xot::Xot::new();
+    let foo = xot.add_name("foo");
+    let root = xot
+        .parse(r#"<p><a/><b><c/><d foo="FOO"/><e/></b></p>"#)
+        .unwrap();
+    let p = xot.document_element(root).unwrap();
+    let a = xot.first_child(p).unwrap();
+    let b = xot.next_sibling(a).unwrap();
+    let c = xot.first_child(b).unwrap();
+    let d = xot.next_sibling(c).unwrap();
+    let foo = xot.attributes(d).get_node(foo).unwrap();
+    assert_eq!(
+        xot.preceding(foo).collect::<Vec<_>>(),
+        xot.preceding(d).collect::<Vec<_>>()
+    );
 }

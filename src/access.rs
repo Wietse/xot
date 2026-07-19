@@ -748,23 +748,7 @@ impl Xot {
     /// assert_eq!(siblings, vec![g, e, d, c, b, a]);
     /// ```
     pub fn preceding(&self, node: Node) -> impl Iterator<Item = Node> + '_ {
-        // start with an empty iterator
-        let mut joined_iterator: Box<dyn Iterator<Item = Node>> = Box::new(std::iter::empty());
-        let mut current_parent = Some(node);
-        while let Some(parent) = current_parent {
-            let mut current_sibling = parent;
-            while let Some(current) = self.previous_sibling(current_sibling) {
-                // add descendants of previous sibling, reversed
-                // this unfortunately requires an extra allocation, as descendants
-                // is not a double iterator.
-                let descendants = Box::new(self.descendants(current).collect::<Vec<_>>());
-                let reverse_descendants = descendants.into_iter().rev();
-                joined_iterator = Box::new(joined_iterator.chain(Box::new(reverse_descendants)));
-                current_sibling = current;
-            }
-            current_parent = self.parent(parent);
-        }
-        joined_iterator
+        Preceding::new(self, node, self.normal_node_filter())
     }
 
     /// Traverse over node edges.
@@ -974,18 +958,7 @@ impl<F: Fn(Node) -> bool> Iterator for ReversePreorder<'_, F> {
 
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(current) = self.current {
-            // if we have a previous sibling, go to the rightmost deepest descendant
-            let previous = self.xot.internal_previous_sibling(current);
-            let next = if let Some(mut node) = previous {
-                while let Some(last_child) = self.xot.internal_last_child(node) {
-                    node = last_child;
-                }
-                Some(node)
-            } else {
-                // if we don't have a previous sibling, go to parent
-                self.xot.parent(current)
-            };
-            self.current = next;
+            self.current = reverse_preorder_step(self.xot, current);
             // if we don't pass the filter, go to the next node
             if !(self.filter)(current) {
                 return self.next();
@@ -994,6 +967,62 @@ impl<F: Fn(Node) -> bool> Iterator for ReversePreorder<'_, F> {
         } else {
             None
         }
+    }
+}
+
+/// One reverse-preorder step from `node`: the rightmost deepest descendant of
+/// the previous sibling, or the parent if there is no previous sibling.
+fn reverse_preorder_step(xot: &Xot, node: Node) -> Option<Node> {
+    if let Some(mut node) = xot.internal_previous_sibling(node) {
+        while let Some(last_child) = xot.internal_last_child(node) {
+            node = last_child;
+        }
+        Some(node)
+    } else {
+        xot.parent(node)
+    }
+}
+
+/// Iterator for the `preceding` axis: the reverse-preorder walk from the
+/// start node, lazily skipping the start node itself and its ancestors.
+///
+/// The walk reaches an ancestor exactly when the nodes before it (and after
+/// the previous ancestor) are exhausted, so ancestors show up in order,
+/// nearest first — a single "next ancestor to skip" pointer is enough to
+/// drop them all in O(1) per step.
+struct Preceding<'a, F> {
+    xot: &'a Xot,
+    current: Option<Node>,
+    next_ancestor: Option<Node>,
+    filter: F,
+}
+
+impl<'a, F: Fn(Node) -> bool> Preceding<'a, F> {
+    fn new(xot: &'a Xot, node: Node, filter: F) -> Self {
+        Self {
+            xot,
+            current: reverse_preorder_step(xot, node),
+            next_ancestor: xot.parent(node),
+            filter,
+        }
+    }
+}
+
+impl<F: Fn(Node) -> bool> Iterator for Preceding<'_, F> {
+    type Item = Node;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(node) = self.current {
+            self.current = reverse_preorder_step(self.xot, node);
+            if Some(node) == self.next_ancestor {
+                self.next_ancestor = self.xot.parent(node);
+                continue;
+            }
+            if (self.filter)(node) {
+                return Some(node);
+            }
+        }
+        None
     }
 }
 
