@@ -369,7 +369,9 @@ impl NameIdBuilder {
     /// The namespaces pushed most recently — i.e. those declared by the
     /// element currently being opened.
     fn top_namespaces(&self) -> &[(PrefixId, NamespaceId)] {
-        self.namespace_stack.last().unwrap()
+        self.namespace_stack
+            .last()
+            .expect("namespace stack always has a bottom entry")
     }
 
     fn element_name_id(
@@ -659,7 +661,9 @@ impl Xot {
             }
             if builder.top_level_element_count > 1 {
                 return Err(ParseError::MultipleElementsAtTopLevel(
-                    builder.second_top_level_element_span.unwrap(),
+                    builder
+                        .second_top_level_element_span
+                        .expect("span is recorded when a second top-level element is opened"),
                 ));
             }
             let document_node = Node::new(builder.tree);
@@ -669,7 +673,10 @@ impl Xot {
         } else {
             // the top level node's span is the problem
             Err(ParseError::UnclosedTag(
-                *builder.open_element_spans.last().unwrap(),
+                *builder
+                    .open_element_spans
+                    .last()
+                    .expect("an unclosed element has a recorded span"),
             ))
         }
     }
@@ -683,7 +690,10 @@ impl Xot {
         } else {
             // the top level node's span is the problem
             Err(ParseError::UnclosedTag(
-                *builder.open_element_spans.last().unwrap(),
+                *builder
+                    .open_element_spans
+                    .last()
+                    .expect("an unclosed element has a recorded span"),
             ))
         }
     }
