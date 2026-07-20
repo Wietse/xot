@@ -2,6 +2,48 @@
 
 ## [Unreleased] - ReleaseDate
 
+### Other changes
+
+- Fixed warnings from lints introduced in newer Rust toolchains (checked with
+  1.97): `mismatched_lifetime_syntaxes` (elided lifetimes in return types now
+  written as `<'_>`), `clippy::manual_ignore_case_cmp` and
+  `clippy::manual_contains`. No behavior changes.
+
+- Added a benchmark suite: `cargo bench --bench perf` (divan wall-clock
+  benches for parse, serialize, axis iteration, name interning, and tree
+  building/manipulation) and `cargo bench --bench memory` (an
+  allocation-accounting bench reporting alloc counts, churn, peak and live
+  bytes per workload).
+
+- `preceding` now uses a lazy custom iterator built on the same
+  reverse-preorder walk as `reverse_preorder`, skipping ancestors in O(1).
+  The previous implementation eagerly collected every preceding subtree into
+  vectors nested in boxed `chain` iterators, which was quadratic on wide
+  sibling lists: on a flat document with 10,000 children the axis drops from
+  ~450 ms to ~84 µs, matching `following`.
+
+- Parsing is much cheaper: `parse` no longer builds the span-information
+  map that `parse_with_span_info` returns (it was constructed and thrown
+  away — for larger documents the dominant transient allocation; error spans
+  are now tracked directly by the parser), element and attribute names are
+  borrowed from the input instead of copied per tag, name interning looks up
+  names without allocating a key (the lookup table is now keyed namespace →
+  name), and entity-free content is no longer copied character by character.
+  Parsing a 10,000-element document drops from ~50,000 allocations to
+  ~10,000 (one per text node, which the tree owns), peak transient memory
+  now equals the final tree size (was 2×), and parse time drops ~3×; error
+  values and spans are unchanged.
+
+- Serialization is much cheaper: the serializer now writes directly to the
+  output instead of building an intermediate string per output token, the
+  output generator no longer constructs two sub-generators per node edge,
+  and text/attribute escaping — as well as entity expansion and whitespace
+  normalization during parsing — only copies the content when there is
+  actually something to change. Serializing a 10,000-element document drops
+  from ~130,000 allocations to 9 and runs ~3× faster; parsing text-heavy
+  documents gets ~10–15% faster. Serialization I/O errors are now propagated
+  as `Error::Io` instead of panicking on a failing writer.
+
 ## [0.31.2] - 2025-04-09
 
 ### Bugs fixed

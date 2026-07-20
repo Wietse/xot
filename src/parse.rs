@@ -5,36 +5,39 @@ use xmlparser::{ElementEnd, StrSpan, Token, Tokenizer};
 use crate::encoding::decode;
 use crate::entity::{parse_attribute, parse_text};
 use crate::error::ParseError;
-use crate::id::{Name, NameId, PrefixId};
+use crate::id::{NameId, PrefixId};
 use crate::xmlvalue::{Attribute, Comment, Element, Namespace, ProcessingInstruction, Text, Value};
 use crate::xotdata::{Node, Xot};
 use crate::NamespaceId;
 
 type Namespaces = Vec<(PrefixId, NamespaceId)>;
 
-struct AttributeBuilder {
-    prefix: String,
-    name: String,
+// the builders borrow prefix and name strings from the input document
+// rather than copying them: they only live until the element or
+// attribute is created, and names repeat constantly
+struct AttributeBuilder<'a> {
+    prefix: &'a str,
+    name: &'a str,
     value: String,
     name_span: Span,
     value_span: Span,
     prefix_span: Span,
 }
 
-struct ElementBuilder {
-    prefix: String,
-    name: String,
+struct ElementBuilder<'a> {
+    prefix: &'a str,
+    name: &'a str,
     namespaces: Namespaces,
-    attributes: Vec<AttributeBuilder>,
+    attributes: Vec<AttributeBuilder<'a>>,
     prefix_span: Span,
     span: Span,
 }
 
-impl ElementBuilder {
-    fn new(prefix: StrSpan<'_>, name: StrSpan<'_>) -> Self {
+impl<'a> ElementBuilder<'a> {
+    fn new(prefix: StrSpan<'a>, name: StrSpan<'a>) -> Self {
         ElementBuilder {
-            prefix: prefix.to_string(),
-            name: name.to_string(),
+            prefix: prefix.as_str(),
+            name: name.as_str(),
             namespaces: Namespaces::new(),
             attributes: Vec::new(),
             prefix_span: prefix.into(),
@@ -43,18 +46,30 @@ impl ElementBuilder {
     }
 }
 
-struct DocumentBuilder {
+struct DocumentBuilder<'a> {
     tree: NodeId,
     current_node_id: NodeId,
     name_id_builder: NameIdBuilder,
-    element_builder: Option<ElementBuilder>,
+    element_builder: Option<ElementBuilder<'a>>,
     seen_ids: HashSet<String>,
     id_nodes: HashMap<String, NodeId>,
     xml_id_id: NameId,
+    /// whether to collect attribute spans for [`SpanInfo`]; the
+    /// trackers below are always maintained as the error paths need them
+    record_spans: bool,
+    /// spans of the currently open elements, for `UnclosedTag` errors
+    open_element_spans: Vec<Span>,
+    /// the first top-level text node and its (consolidated) span, for
+    /// `TextAtTopLevel` errors
+    top_level_text: Option<(NodeId, Span)>,
+    /// number of top-level elements, and the span of the second one,
+    /// for `NoElementAtTopLevel` / `MultipleElementsAtTopLevel` errors
+    top_level_element_count: usize,
+    second_top_level_element_span: Option<Span>,
 }
 
-impl DocumentBuilder {
-    fn new(xot: &mut Xot) -> Self {
+impl<'a> DocumentBuilder<'a> {
+    fn new(xot: &mut Xot, record_spans: bool) -> Self {
         let document = xot.arena.new_node(Value::Document);
         let mut name_id_builder = NameIdBuilder::new(xot.base_prefixes().into_iter().collect());
         let base_prefixes = vec![(xot.empty_prefix_id, xot.no_namespace_id)];
@@ -67,10 +82,15 @@ impl DocumentBuilder {
             seen_ids: HashSet::new(),
             id_nodes: HashMap::new(),
             xml_id_id: xot.xml_id_id,
+            record_spans,
+            open_element_spans: Vec::new(),
+            top_level_text: None,
+            top_level_element_count: 0,
+            second_top_level_element_span: None,
         }
     }
 
-    fn element(&mut self, prefix: StrSpan<'_>, name: StrSpan<'_>) {
+    fn element(&mut self, prefix: StrSpan<'a>, name: StrSpan<'a>) {
         self.element_builder = Some(ElementBuilder::new(prefix, name));
     }
 
@@ -86,8 +106,8 @@ impl DocumentBuilder {
 
     fn attribute(
         &mut self,
-        prefix: StrSpan<'_>,
-        name: StrSpan<'_>,
+        prefix: StrSpan<'a>,
+        name: StrSpan<'a>,
         value: StrSpan<'_>,
     ) -> Result<(), ParseError> {
         let attributes = &mut self.element_builder.as_mut().unwrap().attributes;
@@ -104,17 +124,17 @@ impl DocumentBuilder {
             return Err(ParseError::DuplicateAttribute(attr_name, span));
         }
         let value_span = value.into();
-        let value = parse_attribute(value.as_str().into(), value.start())?.to_string();
+        let value = parse_attribute(value.as_str().into(), value.start())?;
         // if this is an xml:id we want to apply xml:id normalization as described here
         // https://www.w3.org/TR/xml-id/#id-avn
         let value = if name == "id" && prefix == "xml" {
             normalize_xml_id(&value)
         } else {
-            value
+            value.into_owned()
         };
         attributes.push(AttributeBuilder {
-            prefix: prefix.to_string(),
-            name: name.to_string(),
+            prefix: prefix.as_str(),
+            name: name.as_str(),
             value,
             name_span: Span::from_prefix_name(prefix, name),
             value_span,
@@ -136,12 +156,21 @@ impl DocumentBuilder {
         let element_builder = self.element_builder.take().unwrap();
         let span = element_builder.span;
 
-        self.name_id_builder
-            .push(element_builder.namespaces.clone());
+        if self.is_current_node_document(xot) {
+            self.top_level_element_count += 1;
+            if self.top_level_element_count == 2 {
+                self.second_top_level_element_span = Some(span);
+            }
+        }
+        self.open_element_spans.push(span);
+
+        // the namespaces move into the name id builder; the namespace
+        // nodes below are created from its top entry, avoiding a clone
+        self.name_id_builder.push(element_builder.namespaces);
 
         let name_id = self.name_id_builder.element_name_id(
-            &element_builder.prefix,
-            &element_builder.name,
+            element_builder.prefix,
+            element_builder.name,
             element_builder.prefix_span,
             xot,
         )?;
@@ -150,19 +179,19 @@ impl DocumentBuilder {
         self.current_node_id = node_id;
 
         // add namespace nodes
-        for (prefix_id, namespace_id) in &element_builder.namespaces {
+        for &(prefix_id, namespace_id) in self.name_id_builder.top_namespaces() {
             let namespace_node = xot.arena.new_node(Value::Namespace(Namespace {
-                prefix_id: *prefix_id,
-                namespace_id: *namespace_id,
+                prefix_id,
+                namespace_id,
             }));
-            self.current_node_id.append(namespace_node, &mut xot.arena);
+            node_id.append(namespace_node, &mut xot.arena);
         }
         // add attribute nodes
         let mut attribute_spans = Vec::new();
         for attribute_builder in element_builder.attributes {
             let name_id = self.name_id_builder.attribute_name_id(
-                &attribute_builder.prefix,
-                &attribute_builder.name,
+                attribute_builder.prefix,
+                attribute_builder.name,
                 attribute_builder.prefix_span,
                 xot,
             )?;
@@ -185,11 +214,13 @@ impl DocumentBuilder {
                 name_id,
                 value: attribute_builder.value,
             }));
-            attribute_spans.push((
-                name_id,
-                attribute_builder.name_span,
-                attribute_builder.value_span,
-            ));
+            if self.record_spans {
+                attribute_spans.push((
+                    name_id,
+                    attribute_builder.name_span,
+                    attribute_builder.value_span,
+                ));
+            }
             self.current_node_id.append(attribute_node, &mut xot.arena);
         }
 
@@ -211,25 +242,50 @@ impl DocumentBuilder {
         None
     }
 
-    fn text(&mut self, content: &StrSpan, xot: &mut Xot) -> Result<NodeId, ParseError> {
-        let content = parse_text(content.as_str().into(), content.start())?;
-        if let Some(last) = self.consolidate_text(&content, xot) {
-            return Ok(last);
+    // track the first text node directly under the document node so
+    // `TextAtTopLevel` errors have a span without needing a `SpanInfo`;
+    // like `SpanInfo::extend_text_span`, consolidation extends the span
+    fn record_top_level_text(&mut self, node_id: NodeId, span: Span, xot: &Xot) {
+        if !self.is_current_node_document(xot) {
+            return;
         }
-        Ok(self.add(Value::Text(Text::new(content.to_string())), xot))
+        match &mut self.top_level_text {
+            Some((existing, existing_span)) if *existing == node_id => {
+                existing_span.end = span.end;
+            }
+            None => self.top_level_text = Some((node_id, span)),
+            _ => {}
+        }
     }
 
-    fn cdata_text(&mut self, content: &str, xot: &mut Xot) -> Result<NodeId, ParseError> {
-        if let Some(last) = self.consolidate_text(content, xot) {
-            return Ok(last);
-        }
-        Ok(self.add(Value::Text(Text::new(content.to_string())), xot))
+    fn text(&mut self, content: &StrSpan, xot: &mut Xot) -> Result<NodeId, ParseError> {
+        let span: Span = content.into();
+        let parsed = parse_text(content.as_str().into(), content.start())?;
+        let node_id = if let Some(last) = self.consolidate_text(&parsed, xot) {
+            last
+        } else {
+            self.add(Value::Text(Text::new(parsed.into_owned())), xot)
+        };
+        self.record_top_level_text(node_id, span, xot);
+        Ok(node_id)
+    }
+
+    fn cdata_text(&mut self, content: &StrSpan, xot: &mut Xot) -> Result<NodeId, ParseError> {
+        let span: Span = content.into();
+        let node_id = if let Some(last) = self.consolidate_text(content.as_str(), xot) {
+            last
+        } else {
+            self.add(Value::Text(Text::new(content.as_str().to_string())), xot)
+        };
+        self.record_top_level_text(node_id, span, xot);
+        Ok(node_id)
     }
 
     fn close_element_immediate(&mut self, xot: &mut Xot) -> NodeId {
         let current_node = xot.arena.get(self.current_node_id).unwrap();
         if matches!(current_node.get(), Value::Element(_)) {
             self.name_id_builder.pop();
+            self.open_element_spans.pop();
         }
         let closed_node_id = self.current_node_id;
         self.current_node_id = current_node.parent().expect("Cannot close document node");
@@ -255,6 +311,7 @@ impl DocumentBuilder {
                 ));
             }
             self.name_id_builder.pop();
+            self.open_element_spans.pop();
         }
         let closed_node_id = self.current_node_id;
         self.current_node_id = current_node.parent().expect("Cannot close document node");
@@ -309,6 +366,14 @@ impl NameIdBuilder {
         self.namespace_stack.pop();
     }
 
+    /// The namespaces pushed most recently — i.e. those declared by the
+    /// element currently being opened.
+    fn top_namespaces(&self) -> &[(PrefixId, NamespaceId)] {
+        self.namespace_stack
+            .last()
+            .expect("namespace stack always has a bottom entry")
+    }
+
     fn element_name_id(
         &mut self,
         prefix: &str,
@@ -336,8 +401,7 @@ impl NameIdBuilder {
         // https://stackoverflow.com/questions/3312390/xml-default-namespaces-for-unqualified-attribute-names
         let prefix_id = xot.prefix_lookup.get_id_mut(prefix);
         if prefix_id == xot.empty_prefix_id {
-            let name = Name::new(name.to_string(), xot.no_namespace_id);
-            return Ok(xot.name_lookup.get_id_mut(&name));
+            return Ok(xot.name_lookup.get_id_mut(name, xot.no_namespace_id));
         }
         if let Ok(name_id) = self.name_id_with_prefix_id(prefix_id, name, xot) {
             Ok(name_id)
@@ -360,8 +424,7 @@ impl NameIdBuilder {
                 .find_map(|(p, ns)| if *p == prefix_id { Some(*ns) } else { None })
         });
         let namespace_id = namespace_id.ok_or(())?;
-        let name = Name::new(name.to_string(), namespace_id);
-        Ok(xot.name_lookup.get_id_mut(&name))
+        Ok(xot.name_lookup.get_id_mut(name, namespace_id))
     }
 }
 
@@ -510,12 +573,17 @@ pub enum SpanInfoKey {
 /// in the span.
 pub struct SpanInfo {
     map: HashMap<SpanInfoKey, Span>,
+    /// a disabled `SpanInfo` records nothing; used by [`Xot::parse`],
+    /// which does not hand out span information, so the map (tens of
+    /// thousands of entries for larger documents) is never built
+    enabled: bool,
 }
 
 impl SpanInfo {
-    fn new() -> Self {
+    fn new(enabled: bool) -> Self {
         SpanInfo {
             map: HashMap::new(),
+            enabled,
         }
     }
 
@@ -525,10 +593,16 @@ impl SpanInfo {
     }
 
     fn add(&mut self, key: SpanInfoKey, span: Span) {
+        if !self.enabled {
+            return;
+        }
         self.map.insert(key, span);
     }
 
     fn extend_text_span(&mut self, node: Node, span: Span) {
+        if !self.enabled {
+            return;
+        }
         // if we already have span for this (text) node it, we need to store the span with that
         // start and the given ending
         let key = SpanInfoKey::Text(node);
@@ -564,47 +638,62 @@ impl Xot {
     /// tree are located in the source text.
     pub fn parse_with_span_info(&mut self, xml: &str) -> Result<(Node, SpanInfo), ParseError> {
         let tokenizer = Tokenizer::from(xml);
-        let (span_info, builder) = self._parse(tokenizer)?;
-        // we expect both a document as the current node (everything else being
-        // closed) *and* the content of this node containing a single element
-        // if not, we have a problem. We want to produce a parse error for
-        // this, as this is the parser.
-        if builder.is_current_node_document(self) {
-            let document_node = Node::new(builder.tree);
-            let mut element_nodes = Vec::new();
+        let (span_info, builder) = self._parse(tokenizer, true)?;
+        let node = self.finish_document(builder, xml.len())?;
+        Ok((node, span_info))
+    }
 
-            for child in self.children(document_node) {
-                match self.value(child) {
-                    Value::Element(_) => element_nodes.push(child),
-                    Value::Text(_) => {
-                        return Err(ParseError::TextAtTopLevel(
-                            *span_info.get(SpanInfoKey::Text(child)).unwrap(),
-                        ));
-                    }
-                    _ => {}
-                }
+    // we expect both a document as the current node (everything else being
+    // closed) *and* the content of this node containing a single element
+    // if not, we have a problem. We want to produce a parse error for
+    // this, as this is the parser.
+    fn finish_document(
+        &mut self,
+        builder: DocumentBuilder,
+        xml_len: usize,
+    ) -> Result<Node, ParseError> {
+        if builder.is_current_node_document(self) {
+            if let Some((_, span)) = builder.top_level_text {
+                return Err(ParseError::TextAtTopLevel(span));
             }
-            if element_nodes.is_empty() {
-                return Err(ParseError::NoElementAtTopLevel(xml.len()));
+            if builder.top_level_element_count == 0 {
+                return Err(ParseError::NoElementAtTopLevel(xml_len));
             }
-            if element_nodes.len() > 1 {
+            if builder.top_level_element_count > 1 {
                 return Err(ParseError::MultipleElementsAtTopLevel(
-                    *span_info
-                        .get(SpanInfoKey::ElementStart(element_nodes[1]))
-                        .unwrap(),
+                    builder
+                        .second_top_level_element_span
+                        .expect("span is recorded when a second top-level element is opened"),
                 ));
             }
+            let document_node = Node::new(builder.tree);
             self.id_nodes_map
                 .insert(document_node.get(), builder.id_nodes);
-            Ok((document_node, span_info))
+            Ok(document_node)
         } else {
-            let current_node = Node::new(builder.current_node_id);
-
             // the top level node's span is the problem
             Err(ParseError::UnclosedTag(
-                *span_info
-                    .get(SpanInfoKey::ElementStart(current_node))
-                    .unwrap(),
+                *builder
+                    .open_element_spans
+                    .last()
+                    .expect("an unclosed element has a recorded span"),
+            ))
+        }
+    }
+
+    fn finish_fragment(&mut self, builder: DocumentBuilder) -> Result<Node, ParseError> {
+        if builder.is_current_node_document(self) {
+            let document_node = Node::new(builder.tree);
+            self.id_nodes_map
+                .insert(document_node.get(), builder.id_nodes);
+            Ok(document_node)
+        } else {
+            // the top level node's span is the problem
+            Err(ParseError::UnclosedTag(
+                *builder
+                    .open_element_spans
+                    .last()
+                    .expect("an unclosed element has a recorded span"),
             ))
         }
     }
@@ -629,32 +718,20 @@ impl Xot {
         xml: &str,
     ) -> Result<(Node, SpanInfo), ParseError> {
         let tokenizer = Tokenizer::from_fragment(xml, 0..xml.len());
-        let (span_info, builder) = self._parse(tokenizer)?;
-        if builder.is_current_node_document(self) {
-            let document_node = Node::new(builder.tree);
-            self.id_nodes_map
-                .insert(document_node.get(), builder.id_nodes);
-            Ok((document_node, span_info))
-        } else {
-            let current_node = Node::new(builder.current_node_id);
-
-            // the top level node's span is the problem
-            Err(ParseError::UnclosedTag(
-                *span_info
-                    .get(SpanInfoKey::ElementStart(current_node))
-                    .unwrap(),
-            ))
-        }
+        let (span_info, builder) = self._parse(tokenizer, true)?;
+        let node = self.finish_fragment(builder)?;
+        Ok((node, span_info))
     }
 
-    fn _parse(
+    fn _parse<'a>(
         &mut self,
-        mut tokenizer: Tokenizer<'_>,
-    ) -> Result<(SpanInfo, DocumentBuilder), ParseError> {
+        mut tokenizer: Tokenizer<'a>,
+        record_spans: bool,
+    ) -> Result<(SpanInfo, DocumentBuilder<'a>), ParseError> {
         use Token::*;
 
-        let mut builder = DocumentBuilder::new(self);
-        let mut span_info = SpanInfo::new();
+        let mut builder = DocumentBuilder::new(self, record_spans);
+        let mut span_info = SpanInfo::new(record_spans);
 
         let mut position;
         loop {
@@ -689,7 +766,7 @@ impl Xot {
                         span_info.extend_text_span(node_id.into(), text.into());
                     }
                     Cdata { text, span: _ } => {
-                        let node_id = builder.cdata_text(text.as_str(), self)?;
+                        let node_id = builder.cdata_text(&text, self)?;
                         span_info.extend_text_span(node_id.into(), text.into());
                     }
                     ElementStart {
@@ -793,7 +870,12 @@ impl Xot {
     /// # Ok::<(), xot::Error>(())
     /// ```
     pub fn parse(&mut self, xml: &str) -> Result<Node, ParseError> {
-        self.parse_with_span_info(xml).map(|(node, _)| node)
+        // span recording is disabled: the span info would be thrown away
+        // and its map is a substantial part of parsing cost. The spans
+        // that errors need are tracked separately by the builder.
+        let tokenizer = Tokenizer::from(xml);
+        let (_, builder) = self._parse(tokenizer, false)?;
+        self.finish_document(builder, xml.len())
     }
 
     /// Parse a string containing an XML fragment into a document node.
@@ -808,8 +890,9 @@ impl Xot {
     /// <https://www.w3.org/TR/xpath-datamodel/#DocumentNode> which is more
     /// permissive than standard XML.
     pub fn parse_fragment(&mut self, xml: &str) -> Result<Node, ParseError> {
-        self.parse_fragment_with_span_info(xml)
-            .map(|(node, _)| node)
+        let tokenizer = Tokenizer::from_fragment(xml, 0..xml.len());
+        let (_, builder) = self._parse(tokenizer, false)?;
+        self.finish_fragment(builder)
     }
 
     /// Parse bytes containing XML into a node.

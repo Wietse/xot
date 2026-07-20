@@ -34,80 +34,64 @@ pub enum Output<'a> {
     ProcessingInstruction(NameId, Option<&'a str>),
 }
 
-pub(crate) fn gen_outputs(xot: &Xot, node: Node) -> impl Iterator<Item = (Node, Output)> + '_ {
+pub(crate) fn gen_outputs(xot: &Xot, node: Node) -> impl Iterator<Item = (Node, Output<'_>)> + '_ {
+    // a single generator for the whole tree: the per-edge outputs are
+    // inlined rather than produced by nested sub-generators, as a
+    // generator allocates and constructing two per node edge dominated
+    // serialization allocation counts
+    let top_node = node;
     gen!({
-        for edge in xot.traverse(node) {
+        for edge in xot.traverse(top_node) {
             match edge {
-                NodeEdge::Start(current_node) => {
-                    let gen = gen_edge_start(xot, node, current_node);
-                    for output in gen {
-                        yield_!((current_node, output));
-                    }
-                }
-                NodeEdge::End(current_node) => {
-                    let gen = gen_edge_end(xot, current_node);
-                    for output in gen {
-                        yield_!((current_node, output));
-                    }
-                }
-            }
-        }
-    })
-    .into_iter()
-}
+                NodeEdge::Start(node) => {
+                    let value = xot.value(node);
+                    match value {
+                        Value::Document => {}
+                        Value::Element(element) => {
+                            yield_!((node, Output::StartTagOpen(*element)));
 
-fn gen_edge_start(xot: &Xot, top_node: Node, node: Node) -> impl Iterator<Item = Output> + '_ {
-    gen!({
-        let value = xot.value(node);
+                            // serialize any extra prefixes if this is the top
+                            // element of an unattached tree and they aren't
+                            // declared already
+                            let namespaces = xot.namespaces(node);
+                            if node == top_node {
+                                for (prefix_id, namespace_id) in xot.namespaces_in_scope(node) {
+                                    if !namespaces.contains_key(prefix_id) {
+                                        yield_!((node, Output::Prefix(prefix_id, namespace_id)));
+                                    }
+                                }
+                            }
 
-        match value {
-            Value::Document => {}
-            Value::Element(element) => {
-                yield_!(Output::StartTagOpen(*element));
+                            for (prefix_id, namespace_id) in namespaces.iter() {
+                                yield_!((node, Output::Prefix(prefix_id, *namespace_id)));
+                            }
 
-                // serialize any extra prefixes if this is the top element of
-                // an unattached tree and they aren't declared already
-                let namespaces = xot.namespaces(node);
-                if node == top_node {
-                    for (prefix_id, namespace_id) in xot.namespaces_in_scope(node) {
-                        if !namespaces.contains_key(prefix_id) {
-                            yield_!(Output::Prefix(prefix_id, namespace_id,));
+                            for (name_id, value) in xot.attributes(node).iter() {
+                                yield_!((node, Output::Attribute(name_id, value)));
+                            }
+
+                            yield_!((node, Output::StartTagClose));
+                        }
+                        Value::Text(text) => {
+                            yield_!((node, Output::Text(text.get())));
+                        }
+                        Value::Comment(comment) => {
+                            yield_!((node, Output::Comment(comment.get())));
+                        }
+                        Value::ProcessingInstruction(pi) => {
+                            yield_!((node, Output::ProcessingInstruction(pi.target(), pi.data())));
+                        }
+                        Value::Attribute(_) | Value::Namespace(_) => {
+                            // handled in element
                         }
                     }
                 }
-
-                for (prefix_id, namespace_id) in namespaces.iter() {
-                    yield_!(Output::Prefix(prefix_id, *namespace_id,));
+                NodeEdge::End(node) => {
+                    if let Value::Element(element) = xot.value(node) {
+                        yield_!((node, Output::EndTag(*element)));
+                    }
                 }
-
-                for (name_id, value) in xot.attributes(node).iter() {
-                    yield_!(Output::Attribute(name_id, value));
-                }
-
-                yield_!(Output::StartTagClose);
             }
-            Value::Text(text) => {
-                yield_!(Output::Text(text.get()));
-            }
-            Value::Comment(comment) => {
-                yield_!(Output::Comment(comment.get()));
-            }
-            Value::ProcessingInstruction(pi) => {
-                yield_!(Output::ProcessingInstruction(pi.target(), pi.data()));
-            }
-            Value::Attribute(_) | Value::Namespace(_) => {
-                // handled in element
-            }
-        }
-    })
-    .into_iter()
-}
-
-fn gen_edge_end(xot: &Xot, node: Node) -> impl Iterator<Item = Output> + '_ {
-    gen!({
-        let value = xot.value(node);
-        if let Value::Element(element) = value {
-            yield_!(Output::EndTag(*element));
         }
     })
     .into_iter()

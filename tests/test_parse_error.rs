@@ -41,11 +41,14 @@ fn test_unsupported_version() {
 #[test]
 fn test_parse_invalid_xml_declaration() {
     let mut xot = Xot::new();
-    let err = xot.parse(r#"<?xml version="1.0" standalone="yes" encoding="UTF-8"?><a/>"#)
+    let err = xot
+        .parse(r#"<?xml version="1.0" standalone="yes" encoding="UTF-8"?><a/>"#)
         .unwrap_err();
     assert!(matches!(err, xot::ParseError::XmlParser { .. }));
     match err {
-        xot::ParseError::XmlParser(e, _) => assert!(matches!(e, xmlparser::Error::InvalidDeclaration { .. })),
+        xot::ParseError::XmlParser(e, _) => {
+            assert!(matches!(e, xmlparser::Error::InvalidDeclaration { .. }))
+        }
         _ => unreachable!(),
     }
 }
@@ -165,4 +168,49 @@ fn test_invalid_entity() {
     let err = xot.parse(xml).unwrap_err();
     assert!(matches!(err, xot::ParseError::InvalidEntity(_, _)));
     assert_eq!(err.span(), (5..10).into());
+}
+
+// Exact spans for parse errors whose spans are tracked by the document
+// builder (not SpanInfo). Values verified against xot 0.31.2 behavior.
+#[test]
+fn test_unclosed_tag_spans() {
+    let mut xot = Xot::new();
+    // innermost unclosed element: <b> at 4..5
+    let err = xot.parse("<a><b>").unwrap_err();
+    assert!(matches!(err, xot::ParseError::UnclosedTag(span) if span == (4..5).into()));
+    // b is closed, so the unclosed element is <a> at 1..2
+    let mut xot = Xot::new();
+    let err = xot.parse("<a><b></b>").unwrap_err();
+    assert!(matches!(err, xot::ParseError::UnclosedTag(span) if span == (1..2).into()));
+    // same for fragments
+    let mut xot = Xot::new();
+    let err = xot.parse_fragment("<a><b>").unwrap_err();
+    assert!(matches!(err, xot::ParseError::UnclosedTag(span) if span == (4..5).into()));
+    // and for the span-info variant
+    let mut xot = Xot::new();
+    let err = match xot.parse_with_span_info("<a><b>") {
+        Err(err) => err,
+        Ok(_) => panic!("expected UnclosedTag error"),
+    };
+    assert!(matches!(err, xot::ParseError::UnclosedTag(span) if span == (4..5).into()));
+}
+
+#[test]
+fn test_no_element_at_top_level_positions() {
+    let mut xot = Xot::new();
+    let err = xot.parse("").unwrap_err();
+    assert!(matches!(err, xot::ParseError::NoElementAtTopLevel(0)));
+    let mut xot = Xot::new();
+    let err = xot.parse("<!--c-->").unwrap_err();
+    assert!(matches!(err, xot::ParseError::NoElementAtTopLevel(8)));
+}
+
+#[test]
+fn test_whitespace_around_document_element_allowed() {
+    let mut xot = Xot::new();
+    assert!(xot.parse("<a/> ").is_ok());
+    let mut xot = Xot::new();
+    assert!(xot.parse(" <a/>").is_ok());
+    let mut xot = Xot::new();
+    assert!(xot.parse("<a/>\n").is_ok());
 }

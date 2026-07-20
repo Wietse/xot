@@ -4,7 +4,7 @@ use genawaiter::yield_;
 
 use crate::access::NodeEdge;
 use crate::error::Error;
-use crate::id::{Name, NameId, NamespaceId, PrefixId};
+use crate::id::{NameId, NamespaceId, PrefixId};
 use crate::output::FullnameSerializer;
 use crate::xmlvalue::Prefixes;
 use crate::xotdata::{Node, Xot};
@@ -115,7 +115,7 @@ impl Xot {
     /// # Ok::<(), xot::Error>(())
     /// ```
     pub fn name_ns(&self, name: &str, namespace_id: NamespaceId) -> Option<NameId> {
-        self.name_lookup.get_id(&Name::new(name, namespace_id))
+        self.name_lookup.get_id(name, namespace_id)
     }
 
     /// Add name with a namespace.
@@ -144,7 +144,7 @@ impl Xot {
     /// # Ok::<(), xot::Error>(())
     /// ```
     pub fn add_name_ns(&mut self, name: &str, namespace_id: NamespaceId) -> NameId {
-        self.name_lookup.get_id_mut(&Name::new(name, namespace_id))
+        self.name_lookup.get_id_mut(name, namespace_id)
     }
 
     /// Look up namespace.
@@ -258,7 +258,7 @@ impl Xot {
     ///
     /// # Ok::<(), xot::Error>(())
     /// ```
-    pub fn name_ref(&self, name_id: NameId, context: Node) -> Result<xmlname::RefName, Error> {
+    pub fn name_ref(&self, name_id: NameId, context: Node) -> Result<xmlname::RefName<'_>, Error> {
         xmlname::RefName::from_node(self, context, name_id)
     }
 
@@ -472,7 +472,7 @@ impl Xot {
     ///
     /// # Ok::<(), xot::Error>(())
     /// ```
-    pub fn node_name_ref(&self, node: Node) -> Result<Option<xmlname::RefName>, Error> {
+    pub fn node_name_ref(&self, node: Node) -> Result<Option<xmlname::RefName<'_>>, Error> {
         if let Some(name) = self.node_name(node) {
             Ok(Some(self.name_ref(name, node)?))
         } else {
